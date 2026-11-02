@@ -159,6 +159,7 @@ spec:
           - datadog-private-location
           - longhorn-system
           - kube-system
+          - kubelet-serving-cert-approver
           - cilium-secrets
         targets:
             # Avoid enabling every language for every namespace
