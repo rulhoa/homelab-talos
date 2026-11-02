@@ -39,7 +39,7 @@ locals {
       tags       = ["k8s-worker", "talos"]
       ip_address = "10.1.0.21/24"
       cpu_cores  = 8
-      memory     = { dedicated = 8192, floating = 8192 } # Avoid using lower floating memory as it just confuses k8s
+      memory     = { dedicated = 6144, floating = 6144 } # Avoid using lower floating memory as it just confuses k8s
       disks = [
         { interface = "scsi0", size = 30, discard = "on" },  # OS Disk
         { interface = "scsi1", size = 100, discard = "on" }, # Data Disk
@@ -50,7 +50,7 @@ locals {
       tags       = ["k8s-worker", "talos"]
       ip_address = "10.1.0.22/24"
       cpu_cores  = 8
-      memory     = { dedicated = 8192, floating = 8192 } # Avoid using lower floating memory as it just confuses k8s
+      memory     = { dedicated = 6144, floating = 6144 } # Avoid using lower floating memory as it just confuses k8s
       disks = [
         { interface = "scsi0", size = 30, discard = "on" },  # OS Disk
         { interface = "scsi1", size = 100, discard = "on" }, # Data Disk
@@ -61,7 +61,7 @@ locals {
       tags       = ["k8s-worker", "talos"]
       ip_address = "10.1.0.23/24"
       cpu_cores  = 8
-      memory     = { dedicated = 8192, floating = 8192 } # Avoid using lower floating memory as it just confuses k8s
+      memory     = { dedicated = 6144, floating = 6144 } # Avoid using lower floating memory as it just confuses k8s
       disks = [
         { interface = "scsi0", size = 30, discard = "on" },  # OS Disk
         { interface = "scsi1", size = 100, discard = "on" }, # Data Disk
