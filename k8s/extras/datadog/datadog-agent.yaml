@@ -154,15 +154,67 @@ spec:
     apm:
       instrumentation:
         enabled: true
+        disabledNamespaces:
+          - argocd
+          - datadog-private-location
+          - longhorn-system
+          - kube-system
+          - cilium-secrets
         targets:
-          - name: "default-target"
+            # Avoid enabling every language for every namespace
+            # Datadog instructs the scheduled to copy into a volume of every targetted pod a copy of every enabled library
+            # This means aprox 800mb for every pod
+            # ([sum of the language library sizes] + [injector package size]) * [number of injected pods per host]
+
+          # Apply to pods in namespace "raf" that have
+          # spec.template.metadata.labels: php
+          - name: "raf-php"
+            namespaceSelector:
+              matchNames:
+                - "raf"
+            podSelector:
+              matchLabels:
+                datadoghq.com/apm-language: php
             ddTraceVersions:
-              java: "1"
-              python: "4"
-              js: "6"
               php: "1"
-              dotnet: "3"
-              ruby: "2"
+            ddTraceConfigs:
+              - name: "DD_PROFILING_ENABLED"
+                value: "auto"
+              - name: "DD_DATA_STREAMS_ENABLED"
+                value: "true"
+
+          # Apply to pods in namespace "raf" that have
+          # spec.template.metadata.labels: python
+          - name: "raf-python"
+            namespaceSelector:
+              matchNames:
+                - "raf"
+            podSelector:
+              matchLabels:
+                datadoghq.com/apm-language: python
+            ddTraceVersions:
+              python: "4"
+            ddTraceConfigs:
+              - name: "DD_PROFILING_ENABLED"
+                value: "auto"
+              - name: "DD_DATA_STREAMS_ENABLED"
+                value: "true"
+
+          # Fallback 
+          - name: "default-target"
+            namespaceSelector:
+              matchExpressions:
+                - key: kubernetes.io/metadata.name
+                  operator: NotIn
+                  values:
+                    - raf
+            ddTraceVersions: # Ordered from largest to smallest
+              #php: "1" # 400mb
+              python: "4" # ~250mb
+              js: "6" # ~100mb
+              #dotnet: "3" # ~80mb
+              #ruby: "2" # ~80MB
+              java: "1" # ~35MB
             ddTraceConfigs:
               # Continuous profiling
               - name: "DD_PROFILING_ENABLED"
@@ -170,7 +222,91 @@ spec:
               # Data streams: end-to-end latency and visualize streaming pipelines
               - name: "DD_DATA_STREAMS_ENABLED"
                 value: "true"
-    
+
+              #### Examples of selectors
+              ###------------------------------------
+              ###-------- Namespace Selectors -------
+              ###------------------------------------
+              # # 1. By name (any of the listed)
+              # namespaceSelector:
+              #   matchNames: ["raf", "staging"]
+
+              # # 2. By namespace label (the namespace itself must carry it)
+              # namespaceSelector:
+              #   matchLabels:
+              #     team: payments
+
+              # # 3. Everything except some namespaces
+              # namespaceSelector:
+              #   matchExpressions:
+              #     - key: kubernetes.io/metadata.name
+              #       operator: NotIn
+              #       values: ["raf", "sandbox"]
+
+              # # 4. Label value in a set
+              # namespaceSelector:
+              #   matchExpressions:
+              #     - key: env
+              #       operator: In
+              #       values: ["prod", "staging"]
+
+              # # 5. Namespaces that have an opt-in label, any value
+              # namespaceSelector:
+              #   matchExpressions:
+              #     - key: datadoghq.com/apm-instrumentation
+              #       operator: Exists
+
+              # # 6. Combined (AND): label AND name exclusion
+              # namespaceSelector:
+              #   matchLabels:
+              #     team: payments
+              #   matchExpressions:
+              #     - key: kubernetes.io/metadata.name
+              #       operator: NotIn
+              #       values: ["payments-legacy"]
+
+              ###------------------------------------
+              ###-------- Pod Selectors -------------
+              ###------------------------------------
+
+              # 1. Single label
+              # podSelector:
+              #   matchLabels:
+              #     datadoghq.com/apm-language: php
+
+              # # 2. Multiple labels (AND)
+              # podSelector:
+              #   matchLabels:
+              #     app.kubernetes.io/part-of: checkout
+              #     tier: backend
+
+              # # 3. Label value in a set
+              # podSelector:
+              #   matchExpressions:
+              #     - key: datadoghq.com/apm-language
+              #       operator: In
+              #       values: ["python", "javascript"]
+
+              # # 4. Exclude specific apps (this pattern is in Datadog's docs)
+              # podSelector:
+              #   matchExpressions:
+              #     - key: app
+              #       operator: NotIn
+              #       values: ["app1", "app2"]
+
+              # # 5. Opt-in by presence of a label, any value
+              # podSelector:
+              #   matchExpressions:
+              #     - key: datadoghq.com/apm-instrumentation
+              #       operator: Exists
+
+              # # 6. Opt-out: everything without a label
+              # podSelector:
+              #   matchExpressions:
+              #     - key: datadoghq.com/apm-skip
+              #       operator: DoesNotExist
+
+
     # Log collection
     logCollection:
       enabled: true
