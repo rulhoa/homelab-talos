@@ -32,6 +32,20 @@ metadata:
     #      - com.datadoghq.script.runPredefinedScript
 
 spec:
+  global:
+    kubelet:
+      # Talos uses self signed certs
+      tlsVerify: false
+    clusterName: "talos"
+    site: "datadoghq.com"
+    credentials:
+      apiSecret:
+        secretName: "datadog-secret"
+        keyName: "api-key"
+    tags:
+      - "env:homelab"
+    logLevel: warn
+
   override:
     clusterAgent:
       image:
@@ -121,19 +135,9 @@ spec:
             requests: { cpu: 50m, memory: 512Mi }
             limits:   { cpu: 200m, memory: 1Gi }
 
+    securityAgent:
+      logLevel: info
 
-  global:
-    kubelet:
-      # Talos uses self signed certs
-      tlsVerify: false
-    clusterName: "talos"
-    site: "datadoghq.com"
-    credentials:
-      apiSecret:
-        secretName: "datadog-secret"
-        keyName: "api-key"
-    tags:
-      - "env:homelab"
   features:
 
     admissionController:
