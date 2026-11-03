@@ -466,7 +466,7 @@ helm upgrade cilium cilium/cilium --version 1.20.2 \
 cd infrastructure/talos
 
 # Create and mount volume /var/mnt/longhorn using an available disk (our VM should have 2 disks, with 1 available)
-talosctl patch mc --patch @patch-controlplane-longhorn-volume.yaml --nodes 10.1.0.21,10.1.0.22,10.1.0.23
+talosctl patch mc --patch @patch-worker-longhorn-volume.yaml --nodes 10.1.0.21,10.1.0.22,10.1.0.23
 
 # Check if a "u-longhorn" (u for user volume) was mounted in each node
 talosctl get volumestatus | grep longhorn
