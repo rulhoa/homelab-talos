@@ -111,6 +111,7 @@ spec:
             path: /sys/kernel/tracing
       containers:
         agent:
+          logLevel: info
           resources:
             # Agent's Go runtime sizes its scheduler to the host CPU count by default.
             # This scales memory usage proportionally with the CPU count and can cause the Agent container to be OOM-killed even with otherwise modest workloads.
@@ -135,8 +136,6 @@ spec:
             requests: { cpu: 50m, memory: 512Mi }
             limits:   { cpu: 200m, memory: 1Gi }
 
-    securityAgent:
-      logLevel: info
 
   features:
 
