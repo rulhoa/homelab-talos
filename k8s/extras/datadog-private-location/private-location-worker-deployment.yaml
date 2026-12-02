@@ -16,6 +16,10 @@ spec:
             containers:
                 - name: datadog-private-location-worker
                   image: gcr.io/datadoghq/synthetics-private-location-worker:latest
+                  securityContext:
+                      capabilities:
+                          drop:
+                              - NET_RAW
                   resources:
                       requests: { cpu: 50m, memory: 512Mi }
                       limits: { cpu: 200m, memory: 1Gi }
