@@ -18,6 +18,7 @@ spec:
                 - name: datadog-private-location-worker
                   image: gcr.io/datadoghq/synthetics-private-location-worker:latest
                   securityContext:
+                      allowPrivilegeEscalation: false
                       capabilities:
                           drop:
                               - NET_RAW
