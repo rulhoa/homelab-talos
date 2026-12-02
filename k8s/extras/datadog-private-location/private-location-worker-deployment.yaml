@@ -18,6 +18,8 @@ spec:
                 - name: datadog-private-location-worker
                   image: gcr.io/datadoghq/synthetics-private-location-worker:latest
                   securityContext:
+                      runAsUser: 1000
+                      runAsNonRoot: true
                       capabilities:
                           drop:
                               - NET_RAW
