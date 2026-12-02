@@ -13,6 +13,7 @@ spec:
             labels:
                 app: private-location
         spec:
+            automountServiceAccountToken: false
             containers:
                 - name: datadog-private-location-worker
                   image: gcr.io/datadoghq/synthetics-private-location-worker:latest
