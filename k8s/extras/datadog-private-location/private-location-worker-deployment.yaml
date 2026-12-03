@@ -18,11 +18,18 @@ spec:
                 - name: datadog-private-location-worker
                   image: gcr.io/datadoghq/synthetics-private-location-worker:latest
                   securityContext:
+                      # Use the runtime's default syscall filter to reduce kernel attack surface.
+                      seccompProfile:
+                          type: RuntimeDefault
+                      # Prevent gaining privileges through setuid binaries or file capabilities.
                       allowPrivilegeEscalation: false
+                      # Run the worker with an explicit, unprivileged user ID.
                       runAsUser: 1000
+                      # Refuse to start if the effective user would be root.
                       runAsNonRoot: true
                       capabilities:
                           drop:
+                              # Prevent raw socket use, reducing packet spoofing risks.
                               - NET_RAW
                   resources:
                       requests: { cpu: 50m, memory: 512Mi }
