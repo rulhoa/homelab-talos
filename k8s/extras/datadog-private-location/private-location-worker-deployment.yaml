@@ -20,6 +20,7 @@ spec:
                   #image: gcr.io/datadoghq/synthetics-private-location-worker:latest
                   # Default latest image with the latest possibly UNTESTED browser versions
                   image: gcr.io/datadoghq/synthetics-private-location-worker:browsers-latest
+                  imagePullPolicy: Always
                   securityContext:
                       # Use the runtime's default syscall filter to reduce kernel attack surface.
                       seccompProfile:
