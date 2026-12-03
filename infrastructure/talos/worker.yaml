@@ -198,7 +198,9 @@ port: 7445 # KubePrism port.
 apiVersion: v1alpha1
 kind: SysctlConfig
 params:
-    vm.nr_hugepages: "1024"
+    # vm.nr_hugepages: "1024"
+    # Disabled as longhorn V2 is not being used
+    vm.nr_hugepages: "0"
 ---
 apiVersion: v1alpha1
 kind: KernelModuleConfig
