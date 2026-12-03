@@ -19,6 +19,8 @@ spec:
                   image: gcr.io/datadoghq/synthetics-private-location-worker:latest
                   securityContext:
                       allowPrivilegeEscalation: false
+                      runAsUser: 1000
+                      runAsNonRoot: true
                       capabilities:
                           drop:
                               - NET_RAW
