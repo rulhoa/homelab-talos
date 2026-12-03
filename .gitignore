@@ -7,6 +7,8 @@
 *.tfstate
 *.tfstate.*
 .terraform.lock.hcl
+infrastructure/terraform/proxmox-talos-cluster/.terraform.lock.hcl
+
 
 # Crash log files
 crash.log
@@ -28,6 +30,7 @@ override.tf
 override.tf.json
 *_override.tf
 *_override.tf.json
+
 
 # Ignore transient lock info files created by terraform apply
 .terraform.tfstate.lock.info
@@ -319,3 +322,4 @@ __marimo__/
 #secrets/
 .env
 *secrets.yaml
+k8s/extras/datadog-private-location/worker-config-datadog-*.json
