@@ -1,0 +1,23 @@
+# Feature flags for the data-pipeline-lab. This is a COPY of the lab-flags ConfigMap that
+# is also inside ../data-pipeline-lab.yaml, kept here so you can change flags without
+# re-applying the whole lab (re-applying the main file resets both flags to "false").
+#
+#   1. edit a value below ("true" / "false", keep the quotes)
+#   2. kubectl apply -f k8s/extras/data-pipeline-lab/flags/lab-flags.yaml
+#   3. wait ~1 minute for the kubelet to refresh the mounted files (no pod restart needed)
+#
+# It lives in a subfolder on purpose: an ArgoCD Application / `kubectl apply -f <dir>`
+# on the parent folder will not pick it up, so it never fights with the main manifest.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: lab-flags
+  namespace: data-pipeline-lab
+  labels:
+    app: lab-flags
+data:
+  # "true": the sales-generator sends 100x more messages per tick (about 10,000 msg/s).
+  BOOST_SALES_100X: "false"
+  # "true": the raw_to_summary DAG removes half of the products (the last 10 of 20) from
+  #         inventory_summary. "false": the DAG puts every missing product back at 0.
+  DROP_HALF_PRODUCTS: "false"

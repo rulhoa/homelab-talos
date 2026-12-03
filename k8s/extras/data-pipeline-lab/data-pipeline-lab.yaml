@@ -1,0 +1,1703 @@
+# =============================================================================
+# data-pipeline-lab : "Dummy Inventory" lab for Datadog Data Observability
+#
+#   sales-generator (Node.js) --> kafka --> Airflow DAG kafka_to_raw --> Postgres sales_raw
+#   --> Airflow DAG raw_to_summary --> Postgres inventory_summary --> sales-generator (reader)
+#
+# Everything lives in this ONE file (namespace, config, 4 Deployments, Services).
+# See readme.md for deploy / undeploy / feature flags / what to look at in Datadog.
+#
+# Notes
+#  - All state is in emptyDir: deleting a pod wipes its data (this is intended).
+#  - Re-applying this file resets the feature flags to "false". To change flags,
+#    edit and apply flags/lab-flags.yaml instead.
+#  - Unified service tagging: tags.datadoghq.com/{env,service,version} are set on
+#    the Deployment AND the pod template of every app, so a delete + redeploy
+#    lands on the same Datadog services.
+#  - Airflow and Postgres are opted OUT of Datadog admission-controller
+#    mutation (SSI tracer injection) via the admission.datadoghq.com/enabled
+#    label. Airflow reports through OpenLineage only. The Node app and Kafka are auto
+#    instrumented by the cluster-wide Single Step Instrumentation.
+# =============================================================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: data-pipeline-lab
+  labels:
+    # privileged: SSI injection mounts a hostPath volume, which "baseline" rejects.
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/warn: baseline
+    pod-security.kubernetes.io/audit: baseline
+---
+# -----------------------------------------------------------------------------
+# Feature flags. Mounted as FILES (no subPath) in the sales app and in Airflow,
+# so a change propagates within ~1 minute without restarting anything.
+# -----------------------------------------------------------------------------
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: lab-flags
+  namespace: data-pipeline-lab
+  labels:
+    app: lab-flags
+data:
+  # "true": the generator sends 100x more messages per tick.
+  BOOST_SALES_100X: "false"
+  # "true": raw_to_summary DAG removes half of the products from inventory_summary.
+  #         "false": the DAG puts every missing product back (quantity 0).
+  DROP_HALF_PRODUCTS: "false"
+---
+# -----------------------------------------------------------------------------
+# Lab-only credentials. Trivial on purpose: this whole namespace is disposable.
+# The Datadog API key is NOT here: create secret "dd-api-key" (see readme.md).
+# -----------------------------------------------------------------------------
+apiVersion: v1
+kind: Secret
+metadata:
+  name: lab-credentials
+  namespace: data-pipeline-lab
+  labels:
+    app: lab-credentials
+type: Opaque
+stringData:
+  postgres-password: labpass
+  datadog-db-password: datadog
+  airflow-admin-password: admin
+  airflow-webserver-secret-key: lab-only-not-a-secret-0123456789abcdef
+---
+# -----------------------------------------------------------------------------
+# Postgres init script (runs once, on an empty data dir = every fresh pod).
+# -----------------------------------------------------------------------------
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init
+  namespace: data-pipeline-lab
+  labels:
+    app: inventory-db
+data:
+  01-init.sh: |
+    #!/bin/bash
+    set -euo pipefail
+
+    psql -v ON_ERROR_STOP=1 -v ddpw="${DATADOG_DB_PASSWORD}" \
+         --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<'EOSQL'
+
+    -- Airflow metadata lives in its own database on the same server.
+    CREATE DATABASE airflow;
+
+    -- ---- pipeline tables (database "inventory") ------------------------------
+    -- RAW staging: appended by DAG kafka_to_raw, drained by DAG raw_to_summary.
+    CREATE TABLE sales_raw (
+      id              bigserial PRIMARY KEY,
+      product_name    text        NOT NULL,
+      quantity        integer     NOT NULL,
+      kafka_partition integer     NOT NULL,
+      kafka_offset    bigint      NOT NULL,
+      ingested_at     timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (kafka_partition, kafka_offset)   -- makes re-consuming idempotent
+    );
+
+    -- SUMMARY: one row per product, updated by DAG raw_to_summary, read by the app.
+    CREATE TABLE inventory_summary (
+      product_name   text PRIMARY KEY,
+      total_quantity bigint      NOT NULL DEFAULT 0,
+      last_updated   timestamptz NOT NULL DEFAULT now()
+    );
+
+    INSERT INTO inventory_summary (product_name) VALUES
+      ('Anvil'), ('Bolt'), ('Chisel'), ('Drill'), ('Eyelet'),
+      ('Funnel'), ('Gasket'), ('Hammer'), ('Jack'), ('Kettle'),
+      ('Lantern'), ('Magnet'), ('Nozzle'), ('Oilcan'), ('Pliers'),
+      ('Rivet'), ('Saw'), ('Tongs'), ('Valve'), ('Wrench');
+
+    -- ---- Datadog Database Monitoring prerequisites ---------------------------
+    -- Created now so enabling DBM later is just uncommenting the pod annotation
+    -- in the inventory-db Deployment. Harmless while DBM is off.
+    CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+
+    CREATE USER datadog WITH PASSWORD :'ddpw';
+    GRANT pg_monitor TO datadog;
+    GRANT SELECT ON pg_stat_database TO datadog;
+
+    CREATE SCHEMA datadog;
+    GRANT USAGE ON SCHEMA datadog TO datadog;
+    GRANT USAGE ON SCHEMA public TO datadog;
+
+    CREATE OR REPLACE FUNCTION datadog.explain_statement(
+       l_query TEXT,
+       OUT explain JSON
+    )
+    RETURNS SETOF JSON AS
+    $$
+    DECLARE
+    curs REFCURSOR;
+    plan JSON;
+    BEGIN
+       OPEN curs FOR EXECUTE pg_catalog.concat('EXPLAIN (FORMAT JSON) ', l_query);
+       FETCH curs INTO plan;
+       CLOSE curs;
+       RETURN QUERY SELECT plan;
+    END;
+    $$
+    LANGUAGE 'plpgsql'
+    RETURNS NULL ON NULL INPUT
+    SECURITY DEFINER;
+    EOSQL
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inventory-db
+  namespace: data-pipeline-lab
+  labels:
+    app: inventory-db
+    tags.datadoghq.com/env: homelab
+    tags.datadoghq.com/service: inventory-db
+    tags.datadoghq.com/version: 1.0.0
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: inventory-db
+  template:
+    metadata:
+      labels:
+        app: inventory-db
+        tags.datadoghq.com/env: homelab
+        tags.datadoghq.com/service: inventory-db
+        tags.datadoghq.com/version: 1.0.0
+        # No SSI / admission-controller mutation for the database.
+        admission.datadoghq.com/enabled: "false"
+      annotations:
+        # Container logs, tagged as PostgreSQL logs.
+        ad.datadoghq.com/postgres.logs: '[{"source": "postgresql", "service": "inventory-db"}]'
+        # ---------------------------------------------------------------------
+        # Datadog Database Monitoring (DBM) -- DISABLED.
+        # To enable: uncomment the block below, `kubectl apply -f` this file and
+        # let the pod roll (it restarts empty, which is fine for the lab).
+        # The "datadog" user, pg_stat_statements and datadog.explain_statement()
+        # are already created by the init script. The container must stay
+        # named "postgres" for this annotation to match.
+        # ---------------------------------------------------------------------
+        # ad.datadoghq.com/postgres.checks: |
+        #   {
+        #     "postgres": {
+        #       "init_config": {},
+        #       "instances": [
+        #         {
+        #           "dbm": true,
+        #           "host": "%%host%%",
+        #           "port": 5432,
+        #           "username": "datadog",
+        #           "password": "datadog",
+        #           "dbname": "inventory",
+        #           "tags": ["env:homelab", "service:inventory-db"]
+        #         }
+        #       ]
+        #     }
+        #   }
+    spec:
+      automountServiceAccountToken: false
+      # keep Service env vars (e.g. KAFKA_PORT, AIRFLOW_PORT) out of the pod; DNS still works
+      enableServiceLinks: false
+      containers:
+        - name: postgres
+          image: postgres:16
+          args:
+            - -c
+            - shared_preload_libraries=pg_stat_statements
+            - -c
+            - pg_stat_statements.track=all
+            - -c
+            - track_activity_query_size=4096
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_USER
+              value: postgres
+            - name: POSTGRES_DB
+              value: inventory
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: lab-credentials
+                  key: postgres-password
+            - name: DATADOG_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: lab-credentials
+                  key: datadog-db-password
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "inventory"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "inventory"]
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            failureThreshold: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+      volumes:
+        - name: data
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: init
+          configMap:
+            name: postgres-init
+            defaultMode: 493 # 0755, the entrypoint only runs executable *.sh files
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: inventory-db
+  namespace: data-pipeline-lab
+  labels:
+    app: inventory-db
+spec:
+  type: ClusterIP
+  selector:
+    app: inventory-db
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+# -----------------------------------------------------------------------------
+# Kafka: single node, KRaft (no ZooKeeper), plaintext, auto-created topic "sales".
+# -----------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kafka
+  namespace: data-pipeline-lab
+  labels:
+    app: kafka
+    tags.datadoghq.com/env: homelab
+    tags.datadoghq.com/service: kafka
+    tags.datadoghq.com/version: 1.0.0
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: kafka
+  template:
+    metadata:
+      labels:
+        app: kafka
+        tags.datadoghq.com/env: homelab
+        tags.datadoghq.com/service: kafka
+        tags.datadoghq.com/version: 1.0.0
+        # No admission.datadoghq.com/enabled=false here: SSI attaches the Java tracer
+        # to the broker on purpose (add the label back to opt out).
+      annotations:
+        ad.datadoghq.com/kafka.logs: '[{"source": "kafka", "service": "kafka"}]'
+        # Kafka Consumer check run by the node Agent against this broker: consumer
+        # lag, offsets, and (enable_cluster_monitoring) the Kafka Console view.
+        # The FQDN is needed because the Agent runs in another namespace.
+        ad.datadoghq.com/kafka.checks: |
+          {
+            "kafka_consumer": {
+              "init_config": {},
+              "instances": [{
+                "kafka_connect_str": "kafka.data-pipeline-lab.svc.cluster.local:9092",
+                "monitor_unlisted_consumer_groups": true,
+                "enable_cluster_monitoring": true
+              }]
+            }
+          }
+    spec:
+      automountServiceAccountToken: false
+      # A Service named "kafka" would otherwise inject KAFKA_PORT=tcp://... which
+      # the apache/kafka image would try to read as broker configuration.
+      enableServiceLinks: false
+      affinity:
+        # Soft preference: talos-worker-2 is down and worker-3 is tight on memory.
+        # Safe to delete once there is more capacity.
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values: ["talos-worker-1"]
+      containers:
+        - name: kafka
+          image: apache/kafka:3.9.2
+          ports:
+            - name: kafka
+              containerPort: 9092
+          env:
+            - name: KAFKA_NODE_ID
+              value: "1"
+            - name: KAFKA_PROCESS_ROLES
+              value: broker,controller
+            - name: KAFKA_LISTENERS
+              value: PLAINTEXT://:9092,CONTROLLER://:9093
+            - name: KAFKA_ADVERTISED_LISTENERS
+              # FQDN so clients in other namespaces (the Datadog Agent) can resolve it
+              value: PLAINTEXT://kafka.data-pipeline-lab.svc.cluster.local:9092
+            - name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP
+              value: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+            - name: KAFKA_INTER_BROKER_LISTENER_NAME
+              value: PLAINTEXT
+            - name: KAFKA_CONTROLLER_LISTENER_NAMES
+              value: CONTROLLER
+            - name: KAFKA_CONTROLLER_QUORUM_VOTERS
+              value: 1@localhost:9093
+            - name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR
+              value: "1"
+            - name: KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR
+              value: "1"
+            - name: KAFKA_TRANSACTION_STATE_LOG_MIN_ISR
+              value: "1"
+            - name: KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS
+              value: "0"
+            - name: KAFKA_AUTO_CREATE_TOPICS_ENABLE
+              value: "true"
+            - name: KAFKA_NUM_PARTITIONS
+              value: "1"
+            - name: KAFKA_LOG_DIRS
+              value: /var/lib/kafka/data
+            # Bound the disk when BOOST_SALES_100X outpaces the consumer:
+            # segments are rolled at 64 MiB and the oldest are deleted past 256 MiB.
+            - name: KAFKA_LOG_SEGMENT_BYTES
+              value: "67108864"
+            - name: KAFKA_LOG_RETENTION_BYTES
+              value: "268435456"
+            - name: KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS
+              value: "30000"
+            - name: KAFKA_HEAP_OPTS
+              value: -Xms384m -Xmx384m
+          readinessProbe:
+            tcpSocket:
+              port: kafka
+            periodSeconds: 5
+          startupProbe:
+            tcpSocket:
+              port: kafka
+            periodSeconds: 5
+            failureThreshold: 36
+          resources:
+            requests:
+              cpu: 200m
+              memory: 512Mi
+            limits:
+              cpu: "1500m"
+              memory: 1Gi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/kafka/data
+      volumes:
+        - name: data
+          emptyDir:
+            sizeLimit: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka
+  namespace: data-pipeline-lab
+  labels:
+    app: kafka
+spec:
+  type: ClusterIP
+  selector:
+    app: kafka
+  ports:
+    - name: kafka
+      port: 9092
+      targetPort: kafka
+---
+# -----------------------------------------------------------------------------
+# Airflow DAGs. Mounted at /opt/airflow/dags (which is also on sys.path, so the
+# modules lab_common and lab_facets are importable by the DAGs and by the
+# OpenLineage custom-facet hook).
+# -----------------------------------------------------------------------------
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: airflow-dags
+  namespace: data-pipeline-lab
+  labels:
+    app: airflow
+data:
+  # A ConfigMap volume exposes every file through a "..data" symlink pointing at a
+  # timestamped "..2026_..." directory. Airflow follows symlinks while scanning the DAG
+  # folder, sees that directory twice and crashes its DAG file processor with
+  # "Detected recursive loop when walking DAG directory". Ignoring the dot-dot entries
+  # fixes it (the DAG files themselves are plain top-level symlinks and are still found).
+  .airflowignore: |
+    ^\.\.
+  lab_common.py: |
+    """Shared helpers for the data-pipeline-lab DAGs: product catalog, feature
+    flags and the OpenLineage Dataset definitions used for manual lineage."""
+    from __future__ import annotations
+
+    import os
+
+    from openlineage.client.event_v2 import Dataset
+    from openlineage.client.facet_v2 import schema_dataset
+
+    # The 20 products. The LAST 10 are the ones removed when DROP_HALF_PRODUCTS is on.
+    PRODUCTS = [
+        "Anvil", "Bolt", "Chisel", "Drill", "Eyelet",
+        "Funnel", "Gasket", "Hammer", "Jack", "Kettle",
+        "Lantern", "Magnet", "Nozzle", "Oilcan", "Pliers",
+        "Rivet", "Saw", "Tongs", "Valve", "Wrench",
+    ]
+
+    FLAGS_DIR = os.environ.get("FLAGS_DIR", "/etc/lab-flags")
+    PG_NAMESPACE = "postgres://inventory-db:5432"
+    KAFKA_NAMESPACE = "kafka://kafka:9092"
+
+
+    def read_flag(name: str) -> bool:
+        """Read a feature flag from the mounted lab-flags ConfigMap (missing = false)."""
+        try:
+            with open(os.path.join(FLAGS_DIR, name), encoding="utf-8") as fh:
+                return fh.read().strip().lower() == "true"
+        except OSError:
+            return False
+
+
+    def _schema(fields: list[tuple[str, str]]) -> schema_dataset.SchemaDatasetFacet:
+        return schema_dataset.SchemaDatasetFacet(
+            fields=[schema_dataset.SchemaDatasetFacetFields(name=n, type=t) for n, t in fields]
+        )
+
+
+    # OpenLineage dataset naming: namespace = system, name = topic / db.schema.table.
+    def kafka_sales_topic() -> Dataset:
+        return Dataset(
+            namespace=KAFKA_NAMESPACE,
+            name="sales",
+            facets={"schema": _schema([("product", "string"), ("quantity", "integer")])},
+        )
+
+
+    def sales_raw_table() -> Dataset:
+        return Dataset(
+            namespace=PG_NAMESPACE,
+            name="inventory.public.sales_raw",
+            facets={
+                "schema": _schema(
+                    [
+                        ("id", "bigint"),
+                        ("product_name", "text"),
+                        ("quantity", "integer"),
+                        ("kafka_partition", "integer"),
+                        ("kafka_offset", "bigint"),
+                        ("ingested_at", "timestamptz"),
+                    ]
+                )
+            },
+        )
+
+
+    def inventory_summary_table() -> Dataset:
+        return Dataset(
+            namespace=PG_NAMESPACE,
+            name="inventory.public.inventory_summary",
+            facets={
+                "schema": _schema(
+                    [
+                        ("product_name", "text"),
+                        ("total_quantity", "bigint"),
+                        ("last_updated", "timestamptz"),
+                    ]
+                )
+            },
+        )
+  lab_facets.py: |
+    """Custom OpenLineage run facet that records the feature-flag values at the
+    time of every task run.
+
+    Wired up with AIRFLOW__OPENLINEAGE__CUSTOM_RUN_FACETS=lab_facets.flags_run_facet.
+    Look for it under run.facets.labFeatureFlags in the OpenLineage console events
+    printed in the Airflow task logs.
+    """
+    from datetime import datetime, timezone
+
+    from attr import define
+    from openlineage.client.facet_v2 import RunFacet
+
+    import lab_common as lab
+
+
+    @define(kw_only=True)
+    class FeatureFlagsRunFacet(RunFacet):
+        boostSales100x: bool
+        dropHalfProducts: bool
+        flagsReadAt: str
+
+        @staticmethod
+        def _get_schema() -> str:
+            return (
+                "https://github.com/rulhoa/homelab-talos/tree/main/k8s/extras/"
+                "data-pipeline-lab/FeatureFlagsRunFacet.json"
+            )
+
+
+    def flags_run_facet(task_instance, ti_state):
+        """Called by the OpenLineage provider for every task event."""
+        try:
+            return {
+                "labFeatureFlags": FeatureFlagsRunFacet(
+                    boostSales100x=lab.read_flag("BOOST_SALES_100X"),
+                    dropHalfProducts=lab.read_flag("DROP_HALF_PRODUCTS"),
+                    flagsReadAt=datetime.now(timezone.utc).isoformat(),
+                )
+            }
+        except Exception:  # never break a task because of a facet
+            return {}
+  kafka_to_raw.py: |
+    """DAG 1: consume the Kafka topic "sales" and APPEND to the RAW staging table."""
+    from __future__ import annotations
+
+    import json
+    import logging
+    import os
+    import time
+    from datetime import datetime, timedelta
+
+    from airflow import DAG
+    from airflow.operators.python import PythonOperator
+    from airflow.providers.postgres.hooks.postgres import PostgresHook
+
+    import lab_common as lab
+
+    log = logging.getLogger(__name__)
+
+    BOOTSTRAP = os.environ.get("KAFKA_BOOTSTRAP", "kafka:9092")
+    TOPIC = os.environ.get("KAFKA_TOPIC", "sales")
+    GROUP = "airflow-raw-loader"
+    CONN_ID = "inventory_db"
+
+    INSERT_SQL = (
+        "INSERT INTO sales_raw (product_name, quantity, kafka_partition, kafka_offset) "
+        "VALUES %s ON CONFLICT (kafka_partition, kafka_offset) DO NOTHING"
+    )
+
+
+    # ---- Example, DISABLED: explicit per-task ddtrace patching ---------------------
+    # Redundant now that Airflow runs under ddtrace-run (see the container args), which
+    # auto-patches confluent-kafka (Data Streams Monitoring), psycopg2, etc. for every
+    # task. Kept as an example of tracing a single task only: uncomment this function and
+    # the _enable_dsm() call in consume_to_raw, and drop ddtrace-run from the container.
+    #
+    # def _enable_dsm() -> None:
+    #     """Instrument confluent-kafka with the Datadog tracer for Data Streams Monitoring.
+    #
+    #     Done here, inside the one task that consumes, so nothing else in Airflow is traced.
+    #     It must run before confluent_kafka.Consumer is imported. Never fails the task.
+    #     """
+    #     try:
+    #         from ddtrace import patch
+    #
+    #         patch(kafka=True)  # ddtrace integration name for confluent-kafka
+    #         log.info("Datadog DSM instrumentation enabled for confluent-kafka")
+    #     except Exception as exc:  # noqa: BLE001
+    #         log.warning("Datadog DSM instrumentation not enabled: %s", exc)
+
+
+    def consume_to_raw(**_context) -> dict:
+        # _enable_dsm()  # disabled: ddtrace-run already patches confluent-kafka
+        from confluent_kafka import Consumer, KafkaError, KafkaException
+        from psycopg2.extras import execute_values
+
+        max_runtime = int(os.environ.get("MAX_RUNTIME_SECONDS", "50"))
+        batch_size = int(os.environ.get("BATCH_SIZE", "5000"))
+
+        consumer = Consumer(
+            {
+                "bootstrap.servers": BOOTSTRAP,
+                "group.id": GROUP,
+                "enable.auto.commit": False,
+                "auto.offset.reset": "earliest",
+                "session.timeout.ms": 10000,
+            }
+        )
+        consumer.subscribe([TOPIC])
+
+        conn = PostgresHook(postgres_conn_id=CONN_ID).get_conn()
+        started = time.monotonic()
+        deadline = started + max_runtime
+        consumed = bad = empty_polls = 0
+        try:
+            while time.monotonic() < deadline:
+                msgs = consumer.consume(num_messages=batch_size, timeout=2.0)
+                if not msgs:
+                    empty_polls += 1
+                    # joining the group can take a few seconds: be patient on the first polls
+                    if empty_polls >= (3 if consumed else 5):
+                        break
+                    continue
+                empty_polls = 0
+
+                rows = []
+                for msg in msgs:
+                    if msg.error():
+                        if msg.error().code() == KafkaError._PARTITION_EOF:
+                            continue
+                        raise KafkaException(msg.error())
+                    try:
+                        payload = json.loads(msg.value())
+                        rows.append(
+                            (str(payload["product"]), int(payload["quantity"]), msg.partition(), msg.offset())
+                        )
+                    except (ValueError, KeyError, TypeError):
+                        bad += 1
+
+                if rows:
+                    with conn.cursor() as cur:
+                        execute_values(cur, INSERT_SQL, rows, page_size=2000)
+                    conn.commit()  # 1) rows are durable ...
+                    consumed += len(rows)
+                    consumer.commit(asynchronous=False)  # 2) ... then move the Kafka offsets
+        finally:
+            conn.close()
+            consumer.close()
+
+        elapsed = time.monotonic() - started
+        log.info(
+            "Consumed %d sales messages from topic %s in %.1fs (%d unparseable skipped)",
+            consumed, TOPIC, elapsed, bad,
+        )
+        return {"consumed": consumed, "unparseable": bad, "seconds": round(elapsed, 1)}
+
+
+    with DAG(
+        dag_id="kafka_to_raw",
+        description="Consume sales events from Kafka and append them to the RAW staging table.",
+        schedule="* * * * *",
+        start_date=datetime(2025, 1, 1),
+        catchup=False,
+        max_active_runs=1,
+        default_args={"owner": "data-pipeline-lab", "retries": 0},
+        tags=["data-pipeline-lab", "kafka", "postgres", "ingest"],
+        doc_md=(
+            "### kafka_to_raw\n"
+            "Consumes topic `sales` (consumer group `airflow-raw-loader`) and appends the "
+            "events to `inventory.public.sales_raw`. Offsets are committed only after the rows "
+            "are committed; `UNIQUE(kafka_partition, kafka_offset)` makes re-consumption safe."
+        ),
+    ) as dag:
+        PythonOperator(
+            task_id="consume_to_raw",
+            python_callable=consume_to_raw,
+            execution_timeout=timedelta(minutes=2),
+            # Manual lineage: the provider cannot see inside a Python callable.
+            inlets=[lab.kafka_sales_topic()],
+            outlets=[lab.sales_raw_table()],
+            doc_md="Consume Kafka topic `sales` -> append to `sales_raw` (batched inserts).",
+        )
+  raw_to_summary.py: |
+    """DAG 2: sum RAW sales per product, add them to the summary table, purge RAW."""
+    from __future__ import annotations
+
+    import logging
+    from contextlib import closing
+    from datetime import datetime, timedelta
+
+    from airflow import DAG
+    from airflow.operators.python import PythonOperator
+    from airflow.providers.common.sql.operators.sql import SQLExecuteQueryOperator
+    from airflow.providers.postgres.hooks.postgres import PostgresHook
+
+    import lab_common as lab
+
+    log = logging.getLogger(__name__)
+
+    CONN_ID = "inventory_db"
+    CUTOFF = "{{ ti.xcom_pull(task_ids='get_cutoff') | int }}"
+
+
+    def sync_product_catalog(**_context) -> None:
+        """Product verification, driven by the DROP_HALF_PRODUCTS feature flag.
+
+        flag off: make sure all 20 products exist (missing ones are added with 0).
+        flag on : remove the last half of the catalog from the summary table.
+        """
+        drop_half = lab.read_flag("DROP_HALF_PRODUCTS")
+        with closing(PostgresHook(postgres_conn_id=CONN_ID).get_conn()) as conn:
+            with conn, conn.cursor() as cur:
+                if drop_half:
+                    doomed = lab.PRODUCTS[len(lab.PRODUCTS) // 2 :]
+                    cur.execute(
+                        "DELETE FROM inventory_summary WHERE product_name = ANY(%s)", (doomed,)
+                    )
+                    log.warning(
+                        "DROP_HALF_PRODUCTS is ON: removed %d products from inventory_summary (%s)",
+                        cur.rowcount, ", ".join(doomed),
+                    )
+                else:
+                    cur.execute(
+                        "INSERT INTO inventory_summary (product_name, total_quantity, last_updated) "
+                        "SELECT p, 0, now() FROM unnest(%s::text[]) AS p "
+                        "ON CONFLICT (product_name) DO NOTHING",
+                        (lab.PRODUCTS,),
+                    )
+                    log.info(
+                        "DROP_HALF_PRODUCTS is off: added %d missing products (catalog = %d)",
+                        cur.rowcount, len(lab.PRODUCTS),
+                    )
+
+
+    def get_cutoff(**_context) -> int:
+        """Highest RAW id to process in this run (rows arriving later wait for the next run)."""
+        with closing(PostgresHook(postgres_conn_id=CONN_ID).get_conn()) as conn, conn.cursor() as cur:
+            cur.execute("SELECT COALESCE(MAX(id), 0) FROM sales_raw")
+            cutoff = int(cur.fetchone()[0])
+        log.info("Processing RAW rows with id <= %d", cutoff)
+        return cutoff
+
+
+    def warn_missing_products(ti, **_context) -> None:
+        """Warn (never fail) about sales for products that have no summary row."""
+        try:
+            cutoff = int(ti.xcom_pull(task_ids="get_cutoff") or 0)
+            with closing(PostgresHook(postgres_conn_id=CONN_ID).get_conn()) as conn, conn.cursor() as cur:
+                cur.execute(
+                    "SELECT r.product_name, COUNT(*), SUM(r.quantity) "
+                    "FROM sales_raw r LEFT JOIN inventory_summary s USING (product_name) "
+                    "WHERE r.id <= %s AND s.product_name IS NULL "
+                    "GROUP BY r.product_name ORDER BY r.product_name",
+                    (cutoff,),
+                )
+                missing = cur.fetchall()
+            if missing:
+                log.warning(
+                    "%d product(s) have sales but no row in inventory_summary; their sales are "
+                    "ignored: %s",
+                    len(missing),
+                    ", ".join(f"{name} ({n} sales, qty {qty})" for name, n, qty in missing),
+                )
+            else:
+                log.info("All products in this batch exist in inventory_summary")
+        except Exception:  # warnings must never fail the pipeline
+            log.warning("Could not check for missing products", exc_info=True)
+
+
+    with DAG(
+        dag_id="raw_to_summary",
+        description="Sum RAW sales per product, add them to inventory_summary, then purge RAW.",
+        schedule="*/2 * * * *",
+        start_date=datetime(2025, 1, 1),
+        catchup=False,
+        max_active_runs=1,
+        default_args={"owner": "data-pipeline-lab", "retries": 0},
+        tags=["data-pipeline-lab", "postgres", "transform"],
+        doc_md=(
+            "### raw_to_summary\n"
+            "1. `sync_product_catalog` - feature flag `DROP_HALF_PRODUCTS` adds or removes products\n"
+            "2. `get_cutoff` - fixes which RAW rows belong to this run\n"
+            "3. `summarize` - adds per-product totals onto `inventory_summary` (missing products are skipped)\n"
+            "4. `warn_missing` - warns about sales for products with no summary row\n"
+            "5. `purge_raw` - deletes the processed RAW rows"
+        ),
+    ) as dag:
+        raw = lab.sales_raw_table
+        summary = lab.inventory_summary_table
+
+        t_sync = PythonOperator(
+            task_id="sync_product_catalog",
+            python_callable=sync_product_catalog,
+            outlets=[summary()],
+            doc_md="Add missing products (flag off) or drop half of them (flag on).",
+        )
+        t_cutoff = PythonOperator(
+            task_id="get_cutoff",
+            python_callable=get_cutoff,
+            inlets=[raw()],
+            doc_md="Pick the highest RAW id for this run.",
+        )
+        # The SQL operators below give OpenLineage table-level (and column-level)
+        # lineage by parsing the SQL; inlets/outlets are only a fallback.
+        t_summarize = SQLExecuteQueryOperator(
+            task_id="summarize",
+            conn_id=CONN_ID,
+            autocommit=True,
+            sql=f"""
+                WITH batch AS (
+                    SELECT product_name, SUM(quantity) AS qty
+                    FROM sales_raw
+                    WHERE id <= {CUTOFF}
+                    GROUP BY product_name
+                )
+                UPDATE inventory_summary AS s
+                SET total_quantity = s.total_quantity + b.qty,
+                    last_updated   = now()
+                FROM batch AS b
+                WHERE s.product_name = b.product_name
+            """,
+            inlets=[raw()],
+            outlets=[summary()],
+            doc_md="Add the per-product totals of this batch onto inventory_summary.",
+        )
+        t_warn = PythonOperator(
+            task_id="warn_missing",
+            python_callable=warn_missing_products,
+            inlets=[raw(), summary()],
+            doc_md="Warn about sales whose product has no row in inventory_summary.",
+        )
+        t_purge = SQLExecuteQueryOperator(
+            task_id="purge_raw",
+            conn_id=CONN_ID,
+            autocommit=True,
+            sql=f"DELETE FROM sales_raw WHERE id <= {CUTOFF}",
+            outlets=[raw()],
+            doc_md="Delete the RAW rows that were processed, keeping RAW bounded.",
+        )
+
+        t_sync >> t_cutoff >> t_summarize >> t_warn >> t_purge
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: airflow
+  namespace: data-pipeline-lab
+  labels:
+    app: airflow
+    tags.datadoghq.com/env: homelab
+    tags.datadoghq.com/service: airflow
+    tags.datadoghq.com/version: 1.0.0
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: airflow
+  template:
+    metadata:
+      labels:
+        app: airflow
+        tags.datadoghq.com/env: homelab
+        tags.datadoghq.com/service: airflow
+        tags.datadoghq.com/version: 1.0.0
+        # No SSI tracer: Airflow reports to Datadog through OpenLineage only.
+        admission.datadoghq.com/enabled: "false"
+      annotations:
+        ad.datadoghq.com/airflow.logs: '[{"source": "airflow", "service": "airflow"}]'
+    spec:
+      automountServiceAccountToken: false
+      # keep Service env vars (e.g. KAFKA_PORT, AIRFLOW_PORT) out of the pod; DNS still works
+      enableServiceLinks: false
+      affinity:
+        # Soft preference: talos-worker-2 is down and worker-3 is tight on memory.
+        # Safe to delete once there is more capacity.
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values: ["talos-worker-1"]
+      containers:
+        - name: airflow
+          image: apache/airflow:2.11.2-python3.12
+          # The image entrypoint pip-installs _PIP_ADDITIONAL_REQUIREMENTS before
+          # running this command (~1-2 minutes on every pod start).
+          args:
+            - bash
+            - -c
+            - |
+              set -euo pipefail
+              until airflow db check; do echo "waiting for postgres..."; sleep 5; done
+              airflow db migrate
+              airflow users create --username admin --password "${AIRFLOW_ADMIN_PASSWORD}" \
+                --firstname Lab --lastname Admin --role Admin --email admin@example.com || true
+              # ddtrace-run: traces the scheduler and (LocalExecutor subprocesses inherit
+              # it) every task of every DAG. NOT the webserver: under ddtrace-run its
+              # gunicorn master never started and the webserver was killed after 120 s.
+              ddtrace-run airflow scheduler &
+              airflow webserver --port 8080 &
+              wait -n
+              exit 1
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            # ---- Python dependencies installed at startup ---------------------
+            # OpenLineage provider 2.20.3 is Datadog's recommended version for Airflow 2.11.
+            - name: _PIP_ADDITIONAL_REQUIREMENTS
+              value: "apache-airflow-providers-openlineage==2.20.3 confluent-kafka==2.16.2 ddtrace>=3.0"
+            # ---- Datadog tracing for all of Airflow -----------------------------
+            # The scheduler and webserver start under ddtrace-run (see args), and the
+            # LocalExecutor task subprocesses inherit it, so every DAG/task is traced
+            # (psycopg2, confluent-kafka + Data Streams Monitoring, ...). Lineage still
+            # goes through OpenLineage. To trace one task only, see _enable_dsm.
+            - name: DD_SERVICE
+              value: airflow
+            - name: DD_ENV
+              value: homelab
+            - name: DD_VERSION
+              value: 1.0.0
+            - name: DD_DATA_STREAMS_ENABLED
+              value: "true"
+            - name: DD_TRACE_ENABLED
+              value: "true"
+            - name: DD_LOGS_INJECTION
+              value: "true"
+            # same address the admission controller gives the auto-instrumented pods
+            - name: DD_AGENT_HOST
+              value: datadog-agent.datadog.svc.cluster.local
+            # ---- secrets -------------------------------------------------------
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: lab-credentials
+                  key: postgres-password
+            - name: AIRFLOW_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: lab-credentials
+                  key: airflow-admin-password
+            - name: AIRFLOW__WEBSERVER__SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: lab-credentials
+                  key: airflow-webserver-secret-key
+            - name: DD_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: dd-api-key # created by hand, see readme.md (the pod waits for it)
+                  key: api-key
+            # ---- Airflow core ---------------------------------------------------
+            - name: AIRFLOW__CORE__EXECUTOR
+              value: LocalExecutor
+            - name: AIRFLOW__CORE__LOAD_EXAMPLES
+              value: "False"
+            - name: AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION
+              value: "False"
+            - name: AIRFLOW__DATABASE__SQL_ALCHEMY_CONN
+              value: postgresql+psycopg2://postgres:$(POSTGRES_PASSWORD)@inventory-db:5432/airflow
+            - name: AIRFLOW_CONN_INVENTORY_DB
+              value: postgresql://postgres:$(POSTGRES_PASSWORD)@inventory-db:5432/inventory
+            # pick up edited DAG files quickly (default is 5 minutes)
+            - name: AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL
+              value: "30"
+            - name: KAFKA_BOOTSTRAP
+              value: kafka:9092
+            - name: MAX_RUNTIME_SECONDS
+              value: "50"
+            # ---- OpenLineage -> Datadog: report as much as possible -------------
+            # Transport: composite = send to Datadog AND print every event to the
+            # task log (console), so you can read exactly what is emitted.
+            - name: OPENLINEAGE__TRANSPORT__TYPE
+              value: composite
+            - name: OPENLINEAGE__TRANSPORT__TRANSPORTS__DATADOG__TYPE
+              value: datadog
+            - name: OPENLINEAGE__TRANSPORT__TRANSPORTS__CONSOLE__TYPE
+              value: console
+            - name: DD_SITE
+              value: datadoghq.com
+            # Becomes the "env" tag of the jobs in Datadog (and part of a job's identity).
+            - name: OPENLINEAGE_NAMESPACE
+              value: homelab
+            # Everything on, including the full serialized task parameters.
+            - name: AIRFLOW__OPENLINEAGE__EMISSION_POLICY
+              value: >-
+                [{"scope": {}, "controls": {"emit": true, "emit_task_events": true,
+                "emit_dag_events": true, "extract_operator_metadata": true,
+                "include_source_code": true, "hook_lineage": true,
+                "include_full_task_info": true}}]
+            # Extra debug info in events (installed packages, ...): events get big.
+            - name: AIRFLOW__OPENLINEAGE__DEBUG_MODE
+              value: "True"
+            # Seconds allowed for metadata extraction per task (default 10).
+            - name: AIRFLOW__OPENLINEAGE__EXECUTION_TIMEOUT
+              value: "30"
+            # Custom run facet with the feature-flag values (see lab_facets.py).
+            - name: AIRFLOW__OPENLINEAGE__CUSTOM_RUN_FACETS
+              value: lab_facets.flags_run_facet
+            # Uncomment for verbose OpenLineage client logging while troubleshooting:
+            # - name: OPENLINEAGE_CLIENT_LOGGING
+            #   value: DEBUG
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 30
+            failureThreshold: 6
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            failureThreshold: 60 # up to 10 minutes: pip install + db migrate
+          resources:
+            requests:
+              cpu: 300m
+              memory: 1Gi
+            limits:
+              cpu: "3"
+              memory: 3Gi
+          volumeMounts:
+            - name: dags
+              mountPath: /opt/airflow/dags
+              readOnly: true
+            - name: lab-flags
+              mountPath: /etc/lab-flags
+              readOnly: true
+      volumes:
+        - name: dags
+          configMap:
+            name: airflow-dags
+        - name: lab-flags
+          configMap:
+            name: lab-flags
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: airflow
+  namespace: data-pipeline-lab
+  labels:
+    app: airflow
+spec:
+  type: LoadBalancer
+  selector:
+    app: airflow
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+# -----------------------------------------------------------------------------
+# sales-generator: Node.js app (generator loop + reader loop + web UI).
+# Code lives in this ConfigMap; dependencies are npm-installed by an init container.
+# -----------------------------------------------------------------------------
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sales-app
+  namespace: data-pipeline-lab
+  labels:
+    app: sales-generator
+data:
+  app.js: |
+    'use strict';
+
+    const fs = require('fs');
+    const path = require('path');
+    const http = require('http');
+    const { Kafka, logLevel } = require('kafkajs');
+    const { Pool } = require('pg');
+
+    const num = (name, dflt) => {
+      const raw = process.env[name];
+      const v = Number(raw);
+      return raw !== undefined && raw !== '' && Number.isFinite(v) ? v : dflt;
+    };
+
+    const cfg = {
+      port: num('PORT', 3000),
+      kafkaBroker: process.env.KAFKA_BROKER || 'kafka:9092',
+      topic: process.env.KAFKA_TOPIC || 'sales',
+      consumerGroup: process.env.KAFKA_CONSUMER_GROUP || 'airflow-raw-loader',
+      tickMs: num('TICK_MS', 1000),
+      salesPerTick: num('SALES_PER_TICK', 100),
+      jitterPct: num('JITTER_PCT', 20),
+      boostFactor: num('BOOST_FACTOR', 100),
+      maxQuantity: num('MAX_QUANTITY', 10),
+      readerMs: num('READER_MS', 5000),
+      flagsDir: process.env.FLAGS_DIR || '/etc/lab-flags',
+      // Messages per producer.send(). One send is one record batch per partition and the
+      // broker rejects batches over message.max.bytes (1 MiB). Messages are ~50 B, but the
+      // Datadog tracer adds context/DSM headers to each one, so 5000 no longer fit.
+      sendChunk: num('SEND_CHUNK', 1000),
+    };
+
+    const PRODUCTS = [
+      'Anvil', 'Bolt', 'Chisel', 'Drill', 'Eyelet',
+      'Funnel', 'Gasket', 'Hammer', 'Jack', 'Kettle',
+      'Lantern', 'Magnet', 'Nozzle', 'Oilcan', 'Pliers',
+      'Rivet', 'Saw', 'Tongs', 'Valve', 'Wrench',
+    ];
+    const FLAG_NAMES = ['BOOST_SALES_100X', 'DROP_HALF_PRODUCTS'];
+
+    const state = {
+      startedAt: new Date().toISOString(),
+      flags: {},
+      sent: null,   // the last batch sent to Kafka
+      read: null,   // what the reader loop last captured from inventory_summary
+      totals: { batches: 0, messages: 0 },
+      topic: null,  // size of the Kafka topic, from the admin API
+      errors: { generator: null, reader: null, topic: null },
+      config: { tickMs: cfg.tickMs, salesPerTick: cfg.salesPerTick, jitterPct: cfg.jitterPct, boostFactor: cfg.boostFactor, readerMs: cfg.readerMs },
+    };
+
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const log = (...args) => console.log(new Date().toISOString(), ...args);
+
+    // In-memory override for BOOST_SALES_100X, set from the web UI (POST /api/boost).
+    // null = follow the ConfigMap file. Lost on pod restart, by design. Only the
+    // generator reads this flag, so nothing else needs to know about the override.
+    let boostOverride = null;
+
+    function readFlags() {
+      const flags = {};
+      for (const name of FLAG_NAMES) {
+        try {
+          flags[name] = fs.readFileSync(path.join(cfg.flagsDir, name), 'utf8').trim().toLowerCase() === 'true';
+        } catch (err) {
+          flags[name] = false;
+        }
+      }
+      if (boostOverride !== null) flags.BOOST_SALES_100X = boostOverride;
+      return flags;
+    }
+
+    // ---- generator loop: random sales -> Kafka ---------------------------------
+    const kafka = new Kafka({
+      clientId: 'sales-generator',
+      brokers: [cfg.kafkaBroker],
+      logLevel: logLevel.WARN,
+      retry: { initialRetryTime: 500, retries: 20 },
+    });
+    const producer = kafka.producer({ allowAutoTopicCreation: true });
+    let producerConnected = false;
+
+    async function ensureProducer() {
+      while (!producerConnected) {
+        try {
+          await producer.connect();
+          producerConnected = true;
+          log('kafka producer connected to', cfg.kafkaBroker);
+        } catch (err) {
+          state.errors.generator = 'kafka connect: ' + err.message;
+          log('kafka connect failed:', err.message);
+          await sleep(3000);
+        }
+      }
+    }
+
+    async function tick() {
+      const flags = readFlags();
+      state.flags = flags;
+
+      // 100 +/- 20% per tick by default; x100 when the boost flag is on.
+      const jitter = 1 + ((Math.random() * 2 - 1) * cfg.jitterPct) / 100;
+      let count = Math.max(1, Math.round(cfg.salesPerTick * jitter));
+      const boosted = flags.BOOST_SALES_100X === true;
+      if (boosted) count *= cfg.boostFactor;
+
+      const messages = new Array(count);
+      const perProduct = new Map();
+      for (let i = 0; i < count; i += 1) {
+        const product = PRODUCTS[Math.floor(Math.random() * PRODUCTS.length)];
+        const quantity = 1 + Math.floor(Math.random() * cfg.maxQuantity);
+        messages[i] = { key: product, value: JSON.stringify({ product, quantity }) };
+        const agg = perProduct.get(product) || { product, quantity: 0, messages: 0 };
+        agg.quantity += quantity;
+        agg.messages += 1;
+        perProduct.set(product, agg);
+      }
+
+      for (let i = 0; i < messages.length; i += cfg.sendChunk) {
+        await producer.send({ topic: cfg.topic, acks: 1, messages: messages.slice(i, i + cfg.sendChunk) });
+      }
+
+      state.totals.batches += 1;
+      state.totals.messages += count;
+      state.sent = {
+        batch: state.totals.batches,
+        at: new Date().toISOString(),
+        messages: count,
+        boosted,
+        perProduct: Array.from(perProduct.values()).sort((a, b) => a.product.localeCompare(b.product)),
+      };
+      state.errors.generator = null;
+    }
+
+    // ---- topic volume: UNREAD messages (consumer lag) --------------------------
+    // high watermark - committed offset of the consumer group, per partition. If the
+    // group has no commit yet, everything still retained (high - low) is unread.
+    const admin = kafka.admin();
+    let adminConnected = false;
+    async function topicLoop() {
+      for (;;) {
+        try {
+          if (!adminConnected) { await admin.connect(); adminConnected = true; }
+          const offsets = await admin.fetchTopicOffsets(cfg.topic);
+          const committed = await admin.fetchOffsets({ groupId: cfg.consumerGroup, topics: [cfg.topic] });
+          const done = new Map();
+          for (const t of committed) {
+            for (const p of t.partitions) done.set(p.partition, Number(p.offset));
+          }
+          let unread = 0;
+          for (const o of offsets) {
+            const c = done.get(o.partition);
+            const from = c !== undefined && c >= 0 ? Math.max(c, Number(o.low)) : Number(o.low);
+            unread += Math.max(0, Number(o.high) - from);
+          }
+          state.topic = { name: cfg.topic, group: cfg.consumerGroup, unread, partitions: offsets.length, at: new Date().toISOString() };
+          state.errors.topic = null;
+        } catch (err) {
+          // the topic does not exist until the first message is produced
+          state.errors.topic = err.message;
+          try { await admin.disconnect(); } catch (e) { /* ignore */ }
+          adminConnected = false;
+        }
+        await sleep(cfg.readerMs);
+      }
+    }
+
+    async function generatorLoop() {
+      await ensureProducer();
+      for (;;) {
+        const started = Date.now();
+        try {
+          await tick();
+        } catch (err) {
+          state.errors.generator = err.message;
+          log('generator error:', err.message);
+        }
+        await sleep(Math.max(0, cfg.tickMs - (Date.now() - started)));
+      }
+    }
+
+    // ---- reader loop: inventory_summary <- Postgres ----------------------------
+    // Connection settings come from the standard PG* environment variables.
+    const pool = new Pool({ max: 2, connectionTimeoutMillis: 3000 });
+    pool.on('error', (err) => {
+      state.errors.reader = err.message;
+    });
+
+    async function readOnce() {
+      const res = await pool.query(
+        'SELECT product_name, total_quantity, last_updated FROM inventory_summary ORDER BY product_name'
+      );
+      state.read = {
+        at: new Date().toISOString(),
+        rowCount: res.rowCount,
+        rows: res.rows.map((r) => ({
+          product: r.product_name,
+          quantity: Number(r.total_quantity),
+          lastUpdated: r.last_updated ? new Date(r.last_updated).toISOString() : null,
+        })),
+      };
+      state.errors.reader = null;
+      const total = state.read.rows.reduce((sum, r) => sum + r.quantity, 0);
+      log('reader: ' + res.rowCount + ' products, total quantity ' + total);
+    }
+
+    async function readerLoop() {
+      for (;;) {
+        try {
+          await readOnce();
+        } catch (err) {
+          state.errors.reader = err.message;
+          log('reader error:', err.message);
+        }
+        await sleep(cfg.readerMs);
+      }
+    }
+
+    // ---- HTTP: web UI + JSON state + health ------------------------------------
+    const indexHtml = fs.readFileSync(path.join(__dirname, 'index.html'));
+
+    const server = http.createServer((req, res) => {
+      const url = (req.url || '/').split('?')[0];
+      if (url === '/api/state') {
+        state.flags = readFlags();
+        state.boostOverride = boostOverride;
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(state));
+      } else if (url === '/api/boost' && req.method === 'POST') {
+        // body: {"enabled": true|false|null}; null clears the override
+        let body = '';
+        req.on('data', (chunk) => { body += chunk; if (body.length > 1024) req.destroy(); });
+        req.on('end', () => {
+          let enabled;
+          try { enabled = JSON.parse(body || '{}').enabled; } catch (err) { enabled = undefined; }
+          if (enabled !== true && enabled !== false && enabled !== null) {
+            res.writeHead(400, { 'Content-Type': 'text/plain' });
+            res.end('body must be {"enabled": true|false|null}');
+            return;
+          }
+          boostOverride = enabled;
+          log('BOOST_SALES_100X override set to', enabled === null ? 'none (follow ConfigMap)' : enabled);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ boostOverride }));
+        });
+      } else if (url === '/healthz') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('ok');
+      } else if (url === '/') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(indexHtml);
+      } else {
+        res.writeHead(404, { 'Content-Type': 'text/plain' });
+        res.end('not found');
+      }
+    });
+
+    server.listen(cfg.port, () => log('sales-generator listening on :' + cfg.port));
+    state.flags = readFlags();
+    generatorLoop();
+    readerLoop();
+    topicLoop();
+
+    async function shutdown() {
+      log('shutting down');
+      server.close();
+      try { await producer.disconnect(); } catch (err) { /* ignore */ }
+      try { await pool.end(); } catch (err) { /* ignore */ }
+      process.exit(0);
+    }
+    process.on('SIGTERM', shutdown);
+    process.on('SIGINT', shutdown);
+  index.html: |
+    <!doctype html>
+    <html lang="en">
+    <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Dummy Inventory - sales-generator</title>
+    <style>
+      :root { --bg:#f4f6f9; --card:#fff; --ink:#1b2430; --muted:#6a7687; --line:#e2e7ee;
+              --accent:#4b3fbf; --on:#9a3412; --on-bg:#ffedd5; --off:#475569; --off-bg:#e9edf3; --bad:#b42318; }
+      * { box-sizing: border-box; }
+      body { margin:0; font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--ink); }
+      header { background:var(--card); border-bottom:1px solid var(--line); padding:14px 24px; display:flex; flex-wrap:wrap; gap:12px 28px; align-items:center; }
+      h1 { margin:0; font-size:18px; }
+      h1 small { color:var(--muted); font-weight:400; margin-left:8px; }
+      .flags { display:flex; flex-wrap:wrap; gap:10px; margin-left:auto; align-items:center; }
+      .topicsize { font-size:13px; align-self:center; }
+      .topicsize b { font-family:ui-monospace,Menlo,Consolas,monospace; }
+      .flags-title { color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.06em; }
+      .pill { display:inline-flex; gap:8px; align-items:center; padding:5px 12px; border-radius:999px; font-weight:600; font-size:12px; font-family:ui-monospace,Menlo,Consolas,monospace; }
+      .pill.on { background:var(--on-bg); color:var(--on); }
+      .pill.off { background:var(--off-bg); color:var(--off); }
+      .pill b { font-family:system-ui,sans-serif; }
+      button.pill { border:0; cursor:pointer; }
+      button.pill:hover { filter:brightness(1.15); }
+      /* boost button: green = OFF (safe), yellow = ON (flooding Kafka) */
+      button.pill.boost-off { background:#dcfce7; color:#166534; }
+      button.pill.boost-on { background:#fde047; color:#713f12; }
+      .boostwrap { display:inline-flex; flex-direction:column; align-items:center; gap:3px; vertical-align:top; }
+      .linkbtn { background:none; border:0; padding:0; color:var(--muted); cursor:pointer; text-decoration:underline; font-size:10px; }
+      main { display:grid; grid-template-columns:1fr 1fr; gap:20px; padding:20px 24px; }
+      @media (max-width: 900px) { main { grid-template-columns:1fr; } }
+      section { background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+      section h2 { margin:0; padding:12px 16px; font-size:15px; border-bottom:1px solid var(--line); }
+      .meta { padding:8px 16px; color:var(--muted); font-size:12px; border-bottom:1px solid var(--line); min-height:34px; }
+      .meta .boost { color:var(--on); font-weight:600; }
+      .err { color:var(--bad); padding:6px 16px; font-size:12px; }
+      table { width:100%; border-collapse:collapse; }
+      th, td { padding:6px 16px; text-align:left; border-bottom:1px solid var(--line); }
+      th { font-size:12px; color:var(--muted); text-transform:uppercase; letter-spacing:.05em; background:#fafbfd; }
+      td.n, th.n { text-align:right; font-variant-numeric:tabular-nums; }
+      tr:last-child td { border-bottom:0; }
+      td.empty { color:var(--muted); text-align:center; padding:24px; }
+    </style>
+    </head>
+    <body>
+    <header>
+      <h1>Dummy Inventory <small>sales-generator</small></h1>
+      <div class="topicsize" title="messages not yet consumed by the airflow-raw-loader group (log end offset - committed offset)"><span class="flags-title">Kafka topic</span> <b id="topic-size">...</b></div>
+      <div class="flags"><span class="flags-title">Feature flags</span><span id="flags"></span></div>
+    </header>
+    <main>
+      <section>
+        <h2>Last batch sent to Kafka</h2>
+        <div class="meta" id="sent-meta">waiting for the first batch...</div>
+        <div class="err" id="sent-err" hidden></div>
+        <table>
+          <thead><tr><th>Product</th><th class="n">Quantity</th><th class="n">Messages</th></tr></thead>
+          <tbody id="sent-body"><tr><td class="empty" colspan="3">no data yet</td></tr></tbody>
+        </table>
+      </section>
+      <section>
+        <h2>Captured by the reader loop (inventory_summary)</h2>
+        <div class="meta" id="read-meta">waiting for the first read...</div>
+        <div class="err" id="read-err" hidden></div>
+        <table>
+          <thead><tr><th>Product</th><th class="n">Total quantity</th><th class="n">Last updated</th></tr></thead>
+          <tbody id="read-body"><tr><td class="empty" colspan="3">no data yet</td></tr></tbody>
+        </table>
+      </section>
+    </main>
+    <script>
+    (function () {
+      function el(tag, text, cls) {
+        var e = document.createElement(tag);
+        if (text !== undefined && text !== null) e.textContent = text;
+        if (cls) e.className = cls;
+        return e;
+      }
+      function clock(iso) { return iso ? new Date(iso).toLocaleTimeString() : '-'; }
+      function fmt(n) { return Number(n).toLocaleString(); }
+      function row(cells) {
+        var tr = document.createElement('tr');
+        cells.forEach(function (c) { tr.appendChild(el('td', c.text, c.cls)); });
+        return tr;
+      }
+      function setError(id, msg) {
+        var e = document.getElementById(id);
+        e.hidden = !msg;
+        e.textContent = msg ? 'error: ' + msg : '';
+      }
+
+      function setBoost(enabled) {
+        fetch('/api/boost', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: enabled }) })
+          .then(function () { return fetch('/api/state', { cache: 'no-store' }); })
+          .then(function (r) { return r.json(); })
+          .then(render);
+      }
+
+      function render(s) {
+        var ts = document.getElementById('topic-size');
+        ts.textContent = s.topic
+          ? s.topic.name + ': ' + s.topic.unread.toLocaleString() + ' unread'
+          : 'not created yet';
+        var flags = document.getElementById('flags');
+        flags.textContent = '';
+        Object.keys(s.flags).sort().forEach(function (name) {
+          var on = s.flags[name] === true;
+          var isBoost = name === 'BOOST_SALES_100X';
+          var pill = el(isBoost ? 'button' : 'span', null, 'pill ' + (isBoost ? (on ? 'boost-on' : 'boost-off') : (on ? 'on' : 'off')));
+          pill.appendChild(el('span', name));
+          pill.appendChild(el('b', on ? 'ON' : 'OFF'));
+          if (isBoost) {
+            pill.title = 'Click to turn ' + (on ? 'OFF' : 'ON') + ' (in memory only; resets when the pod restarts)';
+            pill.onclick = function () {
+              if (!on && !confirm('Send ~100x more messages per tick? This floods Kafka.')) return;
+              setBoost(!on);
+            };
+          }
+          if (isBoost) {
+            var wrap = el('span', null, 'boostwrap');
+            wrap.appendChild(pill);
+            if (s.boostOverride !== null && s.boostOverride !== undefined) {
+              var clr = el('button', 'reset to ConfigMap', 'linkbtn');
+              clr.title = 'Override active: go back to the value in the ConfigMap';
+              clr.onclick = function () { setBoost(null); };
+              wrap.appendChild(clr);
+            }
+            flags.appendChild(wrap);
+          } else {
+            flags.appendChild(pill);
+          }
+          flags.appendChild(document.createTextNode(' '));
+        });
+
+        var sm = document.getElementById('sent-meta');
+        var sb = document.getElementById('sent-body');
+        sb.textContent = '';
+        if (s.sent) {
+          sm.textContent = 'batch #' + fmt(s.sent.batch) + ' - ' + fmt(s.sent.messages) + ' messages - sent ' + clock(s.sent.at) +
+            ' - total ' + fmt(s.totals.messages) + ' messages ';
+          if (s.sent.boosted) sm.appendChild(el('span', ' [x' + s.config.boostFactor + ' BOOST]', 'boost'));
+          s.sent.perProduct.forEach(function (p) {
+            sb.appendChild(row([{ text: p.product }, { text: fmt(p.quantity), cls: 'n' }, { text: fmt(p.messages), cls: 'n' }]));
+          });
+        }
+        setError('sent-err', s.errors.generator);
+
+        var rm = document.getElementById('read-meta');
+        var rb = document.getElementById('read-body');
+        rb.textContent = '';
+        if (s.read) {
+          rm.textContent = 'read ' + clock(s.read.at) + ' - ' + s.read.rowCount + ' products' +
+            (s.read.rowCount < 20 ? ' (' + (20 - s.read.rowCount) + ' missing from the summary table)' : '') +
+            ' - reads every ' + (s.config.readerMs / 1000) + 's';
+          if (s.read.rows.length === 0) {
+            rb.appendChild(row([{ text: 'summary table is empty', cls: 'empty' }]));
+          }
+          s.read.rows.forEach(function (r) {
+            rb.appendChild(row([{ text: r.product }, { text: fmt(r.quantity), cls: 'n' }, { text: clock(r.lastUpdated), cls: 'n' }]));
+          });
+        }
+        setError('read-err', s.errors.reader);
+      }
+
+      function refresh() {
+        fetch('/api/state', { cache: 'no-store' })
+          .then(function (r) { return r.json(); })
+          .then(render)
+          .catch(function () { document.getElementById('sent-meta').textContent = 'disconnected from the app...'; });
+      }
+      refresh();
+      setInterval(refresh, 1000);
+    })();
+    </script>
+    </body>
+    </html>
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sales-generator
+  namespace: data-pipeline-lab
+  labels:
+    app: sales-generator
+    tags.datadoghq.com/env: homelab
+    tags.datadoghq.com/service: sales-generator
+    tags.datadoghq.com/version: 1.0.0
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: sales-generator
+  template:
+    metadata:
+      labels:
+        app: sales-generator
+        tags.datadoghq.com/env: homelab
+        tags.datadoghq.com/service: sales-generator
+        tags.datadoghq.com/version: 1.0.0
+        # (no admission.datadoghq.com/enabled=false here: this app IS auto-instrumented
+        # by the cluster-wide Single Step Instrumentation, including Data Streams Monitoring.)
+      annotations:
+        ad.datadoghq.com/sales-generator.logs: '[{"source": "nodejs", "service": "sales-generator"}]'
+    spec:
+      automountServiceAccountToken: false
+      # keep Service env vars (e.g. KAFKA_PORT, AIRFLOW_PORT) out of the pod; DNS still works
+      enableServiceLinks: false
+      initContainers:
+        - name: npm-install
+          image: node:22-slim
+          command:
+            - sh
+            - -c
+            - npm install --prefix /deps --no-audit --no-fund --loglevel=error kafkajs@2.2.4 pg@8.23.1
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: deps
+              mountPath: /deps
+      containers:
+        - name: sales-generator
+          image: node:22-slim
+          command: ["node", "/app/app.js"]
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: NODE_PATH
+              value: /deps/node_modules
+            # Datadog (the tracer itself is injected by Single Step Instrumentation)
+            - name: DD_DATA_STREAMS_ENABLED
+              value: "true"
+            - name: DD_LOGS_INJECTION
+              value: "true"
+            - name: KAFKA_BROKER
+              value: kafka:9092
+            - name: KAFKA_TOPIC
+              value: sales
+            # generator: SALES_PER_TICK messages every TICK_MS, varied by +/- JITTER_PCT percent
+            - name: TICK_MS
+              value: "1000"
+            - name: SALES_PER_TICK
+              value: "100"
+            - name: JITTER_PCT
+              value: "20"
+            - name: BOOST_FACTOR
+              value: "100"
+            - name: READER_MS
+              value: "5000"
+            # standard libpq variables read by node-postgres
+            - name: PGHOST
+              value: inventory-db
+            - name: PGPORT
+              value: "5432"
+            - name: PGDATABASE
+              value: inventory
+            - name: PGUSER
+              value: postgres
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: lab-credentials
+                  key: postgres-password
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: app
+              mountPath: /app
+              readOnly: true
+            - name: deps
+              mountPath: /deps
+              readOnly: true
+            - name: lab-flags
+              mountPath: /etc/lab-flags
+              readOnly: true
+      volumes:
+        - name: app
+          configMap:
+            name: sales-app
+        - name: deps
+          emptyDir: {}
+        - name: lab-flags
+          configMap:
+            name: lab-flags
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sales-generator
+  namespace: data-pipeline-lab
+  labels:
+    app: sales-generator
+spec:
+  type: LoadBalancer
+  selector:
+    app: sales-generator
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
