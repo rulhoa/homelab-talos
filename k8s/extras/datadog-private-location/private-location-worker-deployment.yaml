@@ -21,12 +21,11 @@ spec:
                       # Use the runtime's default syscall filter to reduce kernel attack surface.
                       seccompProfile:
                           type: RuntimeDefault
-                      # Prevent gaining privileges through setuid binaries or file capabilities.
-                      allowPrivilegeEscalation: false
-                      # Run the worker with an explicit, unprivileged user ID.
-                      runAsUser: 1000
-                      # Refuse to start if the effective user would be root.
-                      runAsNonRoot: true
+                      # The startup script uses sudo to install the Synthetics CA certificate.
+                      allowPrivilegeEscalation: true
+                      # The image startup script requires root to install the Synthetics CA certificate and configure the synthetics-firewall.
+                      #runAsUser: 1000
+                      #runAsNonRoot: true
                       capabilities:
                           drop:
                               # Prevent raw socket use, reducing packet spoofing risks.
