@@ -16,7 +16,10 @@ spec:
             automountServiceAccountToken: false
             containers:
                 - name: datadog-private-location-worker
-                  image: gcr.io/datadoghq/synthetics-private-location-worker:latest
+                  # Default latest image with the latest TESTED browser versions. Typically only a few days begind
+                  #image: gcr.io/datadoghq/synthetics-private-location-worker:latest
+                  # Default latest image with the latest possibly UNTESTED browser versions
+                  image: gcr.io/datadoghq/synthetics-private-location-worker:browsers-latest
                   securityContext:
                       # Use the runtime's default syscall filter to reduce kernel attack surface.
                       seccompProfile:
@@ -27,9 +30,11 @@ spec:
                       #runAsUser: 1000
                       #runAsNonRoot: true
                       capabilities:
-                          drop:
-                              # Prevent raw socket use, reducing packet spoofing risks.
-                              - NET_RAW
+                        # Required to configure synthetics-firewall
+                        add: ["NET_ADMIN"]
+                        drop:
+                            # Prevent raw socket use, reducing packet spoofing risks.
+                            - NET_RAW
                   resources:
                       requests: { cpu: 50m, memory: 512Mi }
                       limits: { cpu: 200m, memory: 1Gi }
@@ -38,6 +43,23 @@ spec:
                         name: worker-config
                         # Update to the actual file name
                         subPath: worker-config-datadog-private-location-talos-ef8c2830a95c9b1f1cad3179f8e6dd5b.json
+                  ports:
+                    - containerPort: 8080
+                #   livenessProbe:
+                #     httpGet:
+                #         path: /liveness
+                #         port: 8080
+                #     initialDelaySeconds: 30
+                #     periodSeconds: 10
+                #     timeoutSeconds: 2
+                #   readinessProbe:
+                #     initialDelaySeconds: 30
+                #     periodSeconds: 10
+                #     timeoutSeconds: 2
+                #     httpGet:
+                #         path: /readiness
+                #         port: 8080
+
             volumes:
                 - name: worker-config
                   secret:
