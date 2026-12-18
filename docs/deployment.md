@@ -145,6 +145,17 @@ kind: KubeProxyConfig
 enabled: false
 ```
 
+#### Worker image garbage collection
+
+By default, kubelet starts image garbage collection at `imageGCHighThresholdPercent: 85` and continues until usage falls below `imageGCLowThresholdPercent: 80`. The `worker.yaml` KubeletConfig lowers these thresholds to `70` and `60`, respectively, so unused container images are removed earlier and stale images are less likely to fill the worker's EPHEMERAL filesystem.
+
+The same settings can be applied independently to existing worker nodes with `patch-worker-image-gc.yaml`:
+
+```shell
+cd infrastructure/talos
+talosctl patch mc --nodes 10.1.0.21,10.1.0.22,10.1.0.23 --patch @patch-worker-image-gc.yaml
+```
+
 #### Longhorn
 
 Since only the worker nodes will be running LongHorn, manually edit the `worker.yaml` to add the following required kernel modules to the end of the file as a patch:
