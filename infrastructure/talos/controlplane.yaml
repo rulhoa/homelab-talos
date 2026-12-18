@@ -166,10 +166,8 @@ taints:
 apiVersion: v1alpha1
 kind: KubeletConfig
 image: ghcr.io/siderolabs/kubelet:v1.37.1 # The container image used to run the kubelet component.
-# Keep unused images from filling the EPHEMERAL filesystem before kubelet GC runs.
-config:
-    imageGCHighThresholdPercent: 70
-    imageGCLowThresholdPercent: 60
+# Provide extra configuration for the kubelet.
+config: {}
 defaultRuntimeSeccompProfileEnabled: true # Enable container runtime default Seccomp profile.
 ---
 apiVersion: v1alpha1
