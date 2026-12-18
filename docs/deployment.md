@@ -147,7 +147,7 @@ enabled: false
 
 #### Worker image garbage collection
 
-The `worker.yaml` KubeletConfig sets `imageGCHighThresholdPercent` to `70` and `imageGCLowThresholdPercent` to `60`. Kubelet starts removing unused container images when the image filesystem reaches 70% usage and continues until it falls below 60%, helping prevent stale images from filling the worker's EPHEMERAL filesystem.
+By default, kubelet starts image garbage collection at `imageGCHighThresholdPercent: 85` and continues until usage falls below `imageGCLowThresholdPercent: 80`. The `worker.yaml` KubeletConfig lowers these thresholds to `70` and `60`, respectively, so unused container images are removed earlier and stale images are less likely to fill the worker's EPHEMERAL filesystem.
 
 The same settings can be applied independently to existing worker nodes with `patch-worker-image-gc.yaml`:
 
